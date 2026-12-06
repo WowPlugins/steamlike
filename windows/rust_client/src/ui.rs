@@ -886,6 +886,21 @@ impl App {
                     .small()
                     .color(ui.visuals().weak_text_color()),
             );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.cfg.relay.pair_code)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("配对码（留空 = 服务器未启用）"),
+                )
+                .changed()
+            {
+                *dirty = true;
+            }
+            ui.label(
+                egui::RichText::new("配对码需与服务器 rust-relay.toml 的 pair_code 一致")
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
             ui.horizontal(|ui| {
                 ui.label("认证端口：");
                 if ui

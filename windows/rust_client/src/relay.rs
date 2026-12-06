@@ -18,8 +18,10 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, RwLock};
 use tokio::task::{JoinHandle, JoinSet};
@@ -175,7 +177,7 @@ fn run_test(cfg: &RelayConfig) -> Result<String, String> {
     rt.block_on(async move {
         let mut lines = Vec::new();
         for (_, target) in routes {
-            lines.push(test_target(&target, cfg.connect_timeout).await?);
+            lines.push(test_target(&target, &cfg.pair_code, cfg.connect_timeout).await?);
         }
         Ok(lines.join("\n"))
     })
@@ -338,6 +340,11 @@ async fn handle_conn(
     set_keepalive(&outbound, cfg.keepalive);
     let _ = outbound.set_nodelay(true);
 
+    // 服务端启用配对码时必须先完成握手，通过后才允许转发游戏流量
+    if let Err(e) = pair_handshake(&mut outbound, &cfg.pair_code).await {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
+    }
+
     runtime::log(format!("[中转] {peer} 已连接 -> {addr}"));
     let (up, down) = copy_bidirectional(&mut inbound, &mut outbound).await?;
     runtime::log(format!(
@@ -427,7 +434,11 @@ async fn resolve_one(target: &str) -> std::io::Result<SocketAddr> {
         })
 }
 
-async fn test_target(target: &str, connect_timeout: u64) -> Result<String, String> {
+async fn test_target(
+    target: &str,
+    pair_code: &str,
+    connect_timeout: u64,
+) -> Result<String, String> {
     let addr = resolve_one(target)
         .await
         .map_err(|e| format!("解析 {target} 失败: {e}"))?;
@@ -438,11 +449,107 @@ async fn test_target(target: &str, connect_timeout: u64) -> Result<String, Strin
     )
     .await
     {
-        Ok(Ok(_)) => Ok(format!(
-            "{target} -> {addr} 连接成功（{} ms）",
-            start.elapsed().as_millis()
-        )),
+        Ok(Ok(mut stream)) => {
+            let pair_note = match pair_handshake(&mut stream, pair_code).await {
+                Ok(()) if pair_code.trim().is_empty() => "",
+                Ok(()) => "，配对成功",
+                Err(e) => return Err(format!("{target} -> {addr} {e}")),
+            };
+            Ok(format!(
+                "{target} -> {addr} 连接成功{pair_note}（{} ms）",
+                start.elapsed().as_millis()
+            ))
+        }
         Ok(Err(e)) => Err(format!("{target} -> {addr} 连接失败: {e}")),
         Err(_) => Err(format!("{target} -> {addr} 连接超时")),
+    }
+}
+
+/// 服务端等待配对码的最长时间（秒），与 rRelay 保持一致
+const PAIR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 与服务端完成配对码握手（HMAC 挑战响应）。
+///
+/// 协议（见 rRelay README）：
+/// 1. 服务端 → `CHALLENGE <16 字节随机数 hex>\n`
+/// 2. 客户端 → `HMAC-SHA256(配对码的 UTF-8 字节, 随机数) 的 hex\n`
+/// 3. 服务端 → `OK\n`（通过，开始转发）或 `ERR\n`（拒绝，断开）
+///
+/// 配对码为空时跳过握手（服务端未启用校验）。
+async fn pair_handshake(stream: &mut TcpStream, code: &str) -> Result<(), String> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Ok(());
+    }
+
+    let exchange = async {
+        // 1. 读取服务端挑战：CHALLENGE <随机数 hex>
+        let line = read_line(stream, 128).await?;
+        let challenge = String::from_utf8_lossy(&line);
+        let challenge = challenge.trim();
+        let nonce_hex = challenge.strip_prefix("CHALLENGE ").ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("未收到 CHALLENGE，实际收到: {challenge}"),
+            )
+        })?;
+        let nonce = hex::decode(nonce_hex.trim()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("CHALLENGE 随机数非法: {e}"),
+            )
+        })?;
+
+        // 2. 以配对码 UTF-8 字节为 key 计算 HMAC-SHA256，发送 hex
+        let mut mac = Hmac::<Sha256>::new_from_slice(code.as_bytes()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("配对码非法: {e}"),
+            )
+        })?;
+        mac.update(&nonce);
+        let signature = hex::encode(mac.finalize().into_bytes());
+        stream.write_all(signature.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        stream.flush().await?;
+
+        // 3. 读取校验结果
+        let reply = read_line(stream, 16).await?;
+        Ok::<String, std::io::Error>(String::from_utf8_lossy(&reply).trim().to_string())
+    };
+
+    let reply = timeout(PAIR_TIMEOUT, exchange)
+        .await
+        .map_err(|_| "等待配对响应超时（5 秒）".to_string())?
+        .map_err(|e| format!("配对握手失败: {e}"))?;
+
+    match reply.as_str() {
+        "OK" => Ok(()),
+        "ERR" => Err("配对码错误，服务器拒绝连接".to_string()),
+        other => Err(format!("配对响应异常: {other}")),
+    }
+}
+
+/// 从流中读取一行（以 `\n` 结尾，兼容 `\r\n`），超过 `max` 字节视为异常
+async fn read_line(stream: &mut TcpStream, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(16);
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read(&mut byte).await? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "服务端在配对阶段断开连接",
+            ));
+        }
+        if byte[0] == b'\n' {
+            return Ok(buf);
+        }
+        buf.push(byte[0]);
+        if buf.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "配对响应异常（过长）",
+            ));
+        }
     }
 }

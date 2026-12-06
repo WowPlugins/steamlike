@@ -131,6 +131,8 @@ pub struct RelayConfig {
     pub connect_timeout: u64,
     /// TCP keepalive 空闲时间（秒，0 = 关闭）
     pub keepalive: u64,
+    /// 与服务端一致的配对码；留空表示服务端未启用配对校验
+    pub pair_code: String,
 }
 
 impl Default for RelayConfig {
@@ -143,6 +145,7 @@ impl Default for RelayConfig {
             dns_ttl: 60,
             connect_timeout: 8,
             keepalive: 30,
+            pair_code: String::new(),
         }
     }
 }
@@ -164,6 +167,9 @@ impl RelayConfig {
         }
         if self.keepalive > 3600 {
             return Err("keepalive 不能超过 3600 秒".into());
+        }
+        if self.pair_code.contains('\r') || self.pair_code.contains('\n') {
+            return Err("配对码不能包含换行符".into());
         }
         self.routes()?; // 顺带校验服务器地址格式
         Ok(())
