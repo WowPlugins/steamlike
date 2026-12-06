@@ -9,6 +9,7 @@ mod bridge;
 mod clipboard;
 mod config;
 mod hooks;
+mod relay;
 mod runtime;
 mod ui;
 mod win;
@@ -59,6 +60,13 @@ fn main() -> eframe::Result<()> {
     }
     bridge::start();
     clipboard::start();
+
+    // 服务器中转：配置了域名且开启自动启动时，随程序一起启动
+    if cfg.relay.auto_start && !cfg.relay.server.trim().is_empty() {
+        if let Err(e) = relay::start(&cfg.relay) {
+            runtime::log(format!("[中转] 自动启动失败: {e}"));
+        }
+    }
 
     // 角色状态：总开关决定是否扫描游戏进程内存
     wowmem::apply(cfg.enable_state_scan, &cfg.wow_path);
@@ -141,6 +149,7 @@ fn main() -> eframe::Result<()> {
 
     hooks::shutdown();
     win::release_all();
+    relay::stop(); // 释放 3724/8085 监听，避免残留端口
     result
 }
 

@@ -3,6 +3,7 @@
 //! 程序自己的配置保存在 exe 同目录的 `rust_client_config.json`。
 
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// 程序自身配置文件（exe 同目录）
@@ -74,6 +75,8 @@ pub struct ClientConfig {
     pub window_y: Option<i32>,
     /// 启动时恢复上次退出时的窗口位置（默认关闭：每次启动使用系统默认位置）
     pub restore_window_pos: bool,
+    /// 服务器中转（IPv6）配置
+    pub relay: RelayConfig,
 }
 
 impl Default for ClientConfig {
@@ -103,8 +106,118 @@ impl Default for ClientConfig {
             window_x: None,
             window_y: None,
             restore_window_pos: false,
+            relay: RelayConfig::default(),
         }
     }
+}
+
+/* ===== 服务器中转（client 端）配置 ===== */
+
+/// IPv4 -> IPv6 中转配置：本地监听 127.0.0.1:认证/世界端口，转发到服务器同端口。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct RelayConfig {
+    /// 程序启动时是否自动开启中转
+    pub auto_start: bool,
+    /// 服务器域名或 IP（不带端口、不带方括号）
+    pub server: String,
+    /// 认证端口（默认 3724）
+    pub auth_port: u16,
+    /// 世界端口（默认 8085）
+    pub world_port: u16,
+    /// DNS 缓存时间（秒）
+    pub dns_ttl: u64,
+    /// 连接服务器超时（秒）
+    pub connect_timeout: u64,
+    /// TCP keepalive 空闲时间（秒，0 = 关闭）
+    pub keepalive: u64,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            auto_start: false,
+            server: String::new(),
+            auth_port: 3724,
+            world_port: 8085,
+            dns_ttl: 60,
+            connect_timeout: 8,
+            keepalive: 30,
+        }
+    }
+}
+
+impl RelayConfig {
+    /// 校验配置，返回中文错误信息
+    pub fn validate(&self) -> Result<(), String> {
+        if self.auth_port == 0 || self.world_port == 0 {
+            return Err("端口必须在 1-65535 之间".into());
+        }
+        if self.auth_port == self.world_port {
+            return Err("认证端口和世界端口不能相同".into());
+        }
+        if self.connect_timeout == 0 || self.connect_timeout > 60 {
+            return Err("连接超时需在 1-60 秒之间".into());
+        }
+        if self.dns_ttl > 3600 {
+            return Err("DNS 缓存时间不能超过 3600 秒".into());
+        }
+        if self.keepalive > 3600 {
+            return Err("keepalive 不能超过 3600 秒".into());
+        }
+        self.routes()?; // 顺带校验服务器地址格式
+        Ok(())
+    }
+
+    /// 生成两条转发路由：(本地监听地址, 目标地址)
+    pub fn routes(&self) -> Result<Vec<(String, String)>, String> {
+        let server = self.server.trim();
+        if server.is_empty() {
+            return Err("服务器域名不能为空".into());
+        }
+        Ok(vec![
+            (
+                format!("127.0.0.1:{}", self.auth_port),
+                target_for(server, self.auth_port)?,
+            ),
+            (
+                format!("127.0.0.1:{}", self.world_port),
+                target_for(server, self.world_port)?,
+            ),
+        ])
+    }
+}
+
+/// 把「域名 / IPv4 / IPv6」统一拼成可解析的 host:port
+///
+/// 方括号只用于 IPv6 字面量；域名写成 `[www.example.com]:3724` 会导致
+/// 系统 getaddrinfo 解析失败，所以这里统一剥掉再按类型拼回。
+fn target_for(server: &str, port: u16) -> Result<String, String> {
+    let host = server.trim();
+    if host.is_empty() {
+        return Err("服务器域名不能为空".into());
+    }
+    if host.contains("://") || host.contains('/') || host.contains('\\') {
+        return Err("服务器只填域名或 IP，不要带 http:// 或路径".into());
+    }
+    if host.chars().any(|c| c.is_whitespace()) {
+        return Err("服务器域名不能包含空格".into());
+    }
+    // 兼容用户从旧配置直接粘贴的 [域名] / [IPv6]
+    let inner = host.trim_start_matches('[').trim_end_matches(']');
+    if inner.is_empty() {
+        return Err("服务器域名不能为空".into());
+    }
+    if inner.parse::<Ipv6Addr>().is_ok() {
+        return Ok(format!("[{inner}]:{port}")); // IPv6 字面量必须加方括号
+    }
+    if inner.parse::<IpAddr>().is_ok() {
+        return Ok(format!("{inner}:{port}")); // IPv4 字面量
+    }
+    if inner.contains(':') {
+        return Err("域名不能带端口；IPv6 地址请直接填写地址".into());
+    }
+    Ok(format!("{inner}:{port}")) // 普通域名
 }
 
 /* ===== 按键映射数据结构 ===== */

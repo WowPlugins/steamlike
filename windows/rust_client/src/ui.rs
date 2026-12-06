@@ -868,6 +868,158 @@ impl App {
             };
             ui.label(egui::RichText::new(format!("状态：{}", status)).color(color));
 
+            /* ===== 服务器中转（IPv6） ===== */
+            ui.separator();
+            Self::section(ui, "服务器中转（IPv6）");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.cfg.relay.server)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("服务器域名或 IP，例如 www.linux34.top"),
+                )
+                .changed()
+            {
+                *dirty = true;
+            }
+            ui.label(
+                egui::RichText::new("只填域名或 IP，不要带端口和方括号")
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal(|ui| {
+                ui.label("认证端口：");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.cfg.relay.auth_port)
+                            .clamp_range(1..=65535)
+                            .speed(1.0),
+                    )
+                    .changed()
+                {
+                    *dirty = true;
+                }
+                ui.add_space(10.0);
+                ui.label("世界端口：");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.cfg.relay.world_port)
+                            .clamp_range(1..=65535)
+                            .speed(1.0),
+                    )
+                    .changed()
+                {
+                    *dirty = true;
+                }
+            });
+            if ui
+                .checkbox(&mut self.cfg.relay.auto_start, "程序启动时自动开启中转")
+                .changed()
+            {
+                *dirty = true;
+            }
+
+            let relay_running = crate::relay::running();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!relay_running, egui::Button::new("启动中转"))
+                    .clicked()
+                {
+                    if let Err(e) = crate::relay::start(&self.cfg.relay) {
+                        crate::runtime::log(format!("[中转] 启动失败: {e}"));
+                    }
+                }
+                if ui
+                    .add_enabled(relay_running, egui::Button::new("停止中转"))
+                    .clicked()
+                {
+                    crate::relay::stop();
+                }
+                if ui
+                    .add_enabled(!crate::relay::testing(), egui::Button::new("测试连接"))
+                    .clicked()
+                {
+                    if let Err(e) = crate::relay::test_async(self.cfg.relay.clone()) {
+                        crate::runtime::log(format!("[中转] 测试失败: {e}"));
+                    }
+                }
+            });
+
+            let relay_status = if relay_running {
+                format!("运行中（{} 连接）", crate::relay::active_connections())
+            } else {
+                "已停止".to_string()
+            };
+            let relay_color = if relay_running {
+                egui::Color32::from_rgb(0x1B, 0x8A, 0x2E)
+            } else if crate::relay::last_error().is_some() {
+                egui::Color32::from_rgb(0xD3, 0x2F, 0x2F)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.label(egui::RichText::new(format!("状态：{relay_status}")).color(relay_color));
+            if let Some(err) = crate::relay::last_error() {
+                // 错误单独一行显示，避免长文本被窗口右侧裁掉
+                ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(0xD3, 0x2F, 0x2F)));
+            }
+            if relay_running {
+                ui.label(
+                    egui::RichText::new("修改服务器或端口后需先停止中转再重新启动")
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+            if let Some((ok, text)) = crate::relay::test_state() {
+                let test_color = if ok {
+                    egui::Color32::from_rgb(0x1B, 0x8A, 0x2E)
+                } else {
+                    egui::Color32::from_rgb(0xD3, 0x2F, 0x2F)
+                };
+                ui.label(egui::RichText::new(text).color(test_color));
+            }
+            egui::CollapsingHeader::new("高级").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("DNS 缓存：");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.relay.dns_ttl)
+                                .clamp_range(0..=3600)
+                                .speed(10.0)
+                                .suffix(" 秒"),
+                        )
+                        .changed()
+                    {
+                        *dirty = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.label("连接超时：");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.relay.connect_timeout)
+                                .clamp_range(1..=60)
+                                .speed(1.0)
+                                .suffix(" 秒"),
+                        )
+                        .changed()
+                    {
+                        *dirty = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Keepalive：");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cfg.relay.keepalive)
+                                .clamp_range(0..=3600)
+                                .speed(10.0)
+                                .suffix(" 秒"),
+                        )
+                        .changed()
+                    {
+                        *dirty = true;
+                    }
+                });
+            });
+
             /* ===== 键鼠拦截 ===== */
             ui.separator();
             Self::section(ui, "键鼠拦截（全局钩子）");
@@ -1200,6 +1352,12 @@ impl App {
                 ui,
                 if connected { "APK 已连接" } else { "APK 未连接" },
                 if connected { green } else { orange },
+            );
+            let relay_running = crate::relay::running();
+            Self::status_pill(
+                ui,
+                if relay_running { "中转 开" } else { "中转 关" },
+                if relay_running { green } else { muted },
             );
             Self::status_pill(
                 ui,
